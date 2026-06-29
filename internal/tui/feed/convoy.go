@@ -71,7 +71,7 @@ func FetchConvoys(townRoot string) (*ConvoyState, error) {
 
 	for _, c := range openConvoys {
 		// Get detailed status for each convoy
-		convoy := enrichConvoy(townBeads, c)
+		convoy := enrichConvoy(townRoot, townBeads, c)
 		state.InProgress = append(state.InProgress, convoy)
 	}
 
@@ -80,7 +80,7 @@ func FetchConvoys(townRoot string) (*ConvoyState, error) {
 	if err == nil {
 		cutoff := time.Now().Add(-24 * time.Hour)
 		for _, c := range closedConvoys {
-			convoy := enrichConvoy(townBeads, c)
+			convoy := enrichConvoy(townRoot, townBeads, c)
 			if !convoy.ClosedAt.IsZero() && convoy.ClosedAt.After(cutoff) {
 				state.Landed = append(state.Landed, convoy)
 			}
@@ -108,18 +108,13 @@ func listConvoys(beadsDir, status string) ([]convoyListItem, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), constants.BdSubprocessTimeout)
 	defer cancel()
 
-	cmd := exec.CommandContext(ctx, "bd", listArgs...) //nolint:gosec // G204: args are constructed internally
-	util.SetDetachedProcessGroup(cmd)
-	cmd.Dir = beadsDir
-	var stdout bytes.Buffer
-	cmd.Stdout = &stdout
-
-	if err := cmd.Run(); err != nil {
+	stdout, err := runFeedBDJSON(ctx, beadsDir, listArgs...)
+	if err != nil {
 		return nil, err
 	}
 
 	var rawItems []convoyListItem
-	if err := json.Unmarshal(stdout.Bytes(), &rawItems); err != nil {
+	if err := json.Unmarshal(stdout, &rawItems); err != nil {
 		return nil, err
 	}
 
@@ -152,7 +147,7 @@ func feedConvoyHasLabel(labels []string, target string) bool {
 }
 
 // enrichConvoy adds tracked issue counts to a convoy
-func enrichConvoy(beadsDir string, item convoyListItem) Convoy {
+func enrichConvoy(townRoot, beadsDir string, item convoyListItem) Convoy {
 	convoy := Convoy{
 		ID:     item.ID,
 		Title:  item.Title,
@@ -172,7 +167,7 @@ func enrichConvoy(beadsDir string, item convoyListItem) Convoy {
 	}
 
 	// Get tracked issues and their status
-	tracked := getTrackedIssueStatus(beadsDir, item.ID)
+	tracked := getTrackedIssueStatus(townRoot, beadsDir, item.ID)
 	convoy.Total = len(tracked)
 	for _, t := range tracked {
 		if t.Status == "closed" {
