@@ -14,6 +14,7 @@ import (
 
 	"github.com/steveyegge/gastown/internal/beads"
 	"github.com/steveyegge/gastown/internal/constants"
+	"github.com/steveyegge/gastown/internal/session"
 	"github.com/steveyegge/gastown/internal/util"
 )
 
@@ -197,7 +198,11 @@ func parseBeadContext(beadID string) (actor, rig, role string) {
 	case constants.RoleMayor, constants.RoleDeacon:
 		actor = parsedRole
 	case constants.RoleWitness, constants.RoleRefinery:
-		actor = parsedRole
+		if parsedRig != "" {
+			actor = parsedRig + "/" + parsedRole
+		} else {
+			actor = parsedRole
+		}
 	case constants.RoleCrew:
 		if name != "" {
 			actor = parsedRig + "/crew/" + name
@@ -206,7 +211,7 @@ func parseBeadContext(beadID string) (actor, rig, role string) {
 		}
 	case constants.RolePolecat:
 		if name != "" {
-			actor = parsedRig + "/" + name
+			actor = parsedRig + "/polecats/" + name
 		} else {
 			actor = parsedRole
 		}
@@ -239,6 +244,7 @@ func NewGtEventsSource(townRoot string) (*GtEventsSource, error) {
 	if err != nil {
 		return nil, err
 	}
+	_ = session.InitRegistry(townRoot)
 
 	ctx, cancel := context.WithCancel(context.Background())
 
@@ -381,41 +387,162 @@ func parseGtEventLine(line string) *Event {
 	// Extract role from actor
 	role := ""
 	if ge.Actor != "" {
-		parts := strings.Split(ge.Actor, "/")
-		if len(parts) >= 2 {
-			role = parts[len(parts)-1]
-			// Check for known roles
-			switch parts[len(parts)-1] {
-			case constants.RoleWitness, constants.RoleRefinery:
-				role = parts[len(parts)-1]
-			default:
-				// Could be polecat name - check second-to-last part
-				if len(parts) >= 2 {
-					switch parts[len(parts)-2] {
-					case "polecats":
-						role = constants.RolePolecat
-					case constants.RoleCrew:
-						role = constants.RoleCrew
-					}
-				}
+		if _, _, parsedRole, ok := parseAgentAddress(ge.Actor); ok {
+			role = parsedRole
+		} else {
+			parts := strings.Split(strings.TrimSuffix(ge.Actor, "/"), "/")
+			if len(parts) == 1 {
+				role = parts[0]
 			}
-		} else if len(parts) == 1 {
-			role = parts[0]
 		}
 	}
 
 	// Build message from event type and payload
 	message := buildEventMessage(ge.Type, ge.Payload)
+	agentID, agentRig, agentRole, aliases := deriveEventAgent(ge)
 
 	return &Event{
-		Time:    t,
-		Type:    ge.Type,
-		Actor:   ge.Actor,
-		Target:  getPayloadString(ge.Payload, "bead"),
-		Message: message,
-		Rig:     rig,
-		Role:    role,
-		Raw:     line,
+		Time:         t,
+		Type:         ge.Type,
+		Actor:        ge.Actor,
+		Target:       getPayloadString(ge.Payload, "bead"),
+		Message:      message,
+		Rig:          rig,
+		Role:         role,
+		AgentID:      agentID,
+		AgentRig:     agentRig,
+		AgentRole:    agentRole,
+		AgentAliases: aliases,
+		Raw:          line,
+	}
+}
+
+func deriveEventAgent(ge GtEvent) (id, rig, role string, aliases []string) {
+	addAlias := func(value string) {
+		value = strings.TrimSpace(strings.TrimSuffix(value, "/"))
+		if value != "" && value != "unknown" {
+			aliases = append(aliases, value)
+		}
+	}
+
+	addAlias(ge.Actor)
+	sessionName := getPayloadString(ge.Payload, "session")
+	addAlias(sessionName)
+
+	if agent := getPayloadString(ge.Payload, "agent"); agent != "" && agent != "unknown" {
+		id = agent
+	}
+
+	switch ge.Type {
+	case "spawn":
+		spawnRig := getPayloadString(ge.Payload, "rig")
+		polecat := getPayloadString(ge.Payload, "polecat")
+		if spawnRig != "" && polecat != "" {
+			id = spawnRig + "/polecats/" + polecat
+		}
+	case "sling":
+		if target := getPayloadString(ge.Payload, "target"); target != "" {
+			addAlias(target)
+			if _, _, _, ok := parseAgentAddress(target); ok {
+				id = target
+			}
+		}
+	case "session_death", "session_end", "kill":
+		if id == "" {
+			if _, _, _, ok := parseAgentAddress(ge.Actor); ok {
+				id = ge.Actor
+			}
+		}
+		if id == "" && sessionName != "" {
+			if sessionID, _, _, ok := agentFromSessionName(sessionName); ok {
+				id = sessionID
+			}
+		}
+	default:
+		if id == "" {
+			if _, _, _, ok := parseAgentAddress(ge.Actor); ok {
+				id = ge.Actor
+			}
+		}
+	}
+
+	if id == "" {
+		return "", "", "", aliases
+	}
+
+	var ok bool
+	id, rig, role, ok = parseAgentAddress(id)
+	if !ok {
+		return "", "", "", aliases
+	}
+
+	addAlias(id)
+	if legacy := legacyPolecatAddress(id); legacy != "" {
+		addAlias(legacy)
+	}
+
+	return id, rig, role, aliases
+}
+
+func parseAgentAddress(address string) (id, rig, role string, ok bool) {
+	address = strings.TrimSpace(strings.TrimSuffix(address, "/"))
+	if address == "" || address == "unknown" || address == "gt" {
+		return "", "", "", false
+	}
+
+	switch address {
+	case constants.RoleMayor, constants.RoleDeacon:
+		return address, "", address, true
+	}
+
+	parts := strings.Split(address, "/")
+	switch len(parts) {
+	case 2:
+		rig, name := parts[0], parts[1]
+		if rig == "" || name == "" || name == constants.RoleCrew || name == "polecats" {
+			return "", "", "", false
+		}
+		switch name {
+		case constants.RoleWitness, constants.RoleRefinery:
+			return rig + "/" + name, rig, name, true
+		default:
+			return rig + "/polecats/" + name, rig, constants.RolePolecat, true
+		}
+	case 3:
+		rig, group, name := parts[0], parts[1], parts[2]
+		if rig == "" || name == "" {
+			return "", "", "", false
+		}
+		switch group {
+		case constants.RoleCrew:
+			return rig + "/crew/" + name, rig, constants.RoleCrew, true
+		case "polecats":
+			return rig + "/polecats/" + name, rig, constants.RolePolecat, true
+		default:
+			return "", "", "", false
+		}
+	default:
+		return "", "", "", false
+	}
+}
+
+func agentFromSessionName(sessionName string) (id, rig, role string, ok bool) {
+	identity, err := session.ParseSessionName(sessionName)
+	if err != nil || identity == nil {
+		return "", "", "", false
+	}
+
+	switch identity.Role {
+	case session.RoleWitness:
+		return identity.Rig + "/" + constants.RoleWitness, identity.Rig, constants.RoleWitness, true
+	case session.RoleRefinery:
+		return identity.Rig + "/" + constants.RoleRefinery, identity.Rig, constants.RoleRefinery, true
+	case session.RoleCrew:
+		return identity.Rig + "/crew/" + identity.Name, identity.Rig, constants.RoleCrew, true
+	case session.RolePolecat:
+		return identity.Rig + "/polecats/" + identity.Name, identity.Rig, constants.RolePolecat, true
+	default:
+		return "", "", "", false
 	}
 }
 

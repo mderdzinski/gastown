@@ -2,6 +2,7 @@ package feed
 
 import (
 	"os/exec"
+	"strings"
 	"sync"
 	"time"
 
@@ -42,14 +43,18 @@ const (
 
 // Event represents an activity event
 type Event struct {
-	Time    time.Time
-	Type    string // create, update, complete, fail, delete
-	Actor   string // who did it (e.g., "gastown/crew/joe")
-	Target  string // what was affected (e.g., "gt-xyz")
-	Message string // human-readable description
-	Rig     string // which rig
-	Role    string // actor's role
-	Raw     string // raw line for fallback display
+	Time         time.Time
+	Type         string // create, update, complete, fail, delete
+	Actor        string // who did it (e.g., "gastown/crew/joe")
+	Target       string // what was affected (e.g., "gt-xyz")
+	Message      string // human-readable description
+	Rig          string // which rig
+	Role         string // actor's role
+	AgentID      string // normalized live agent affected by the event
+	AgentRig     string // rig for AgentID when it differs from Actor/Rig
+	AgentRole    string // role for AgentID when it differs from Actor/Role
+	AgentAliases []string
+	Raw          string // raw line for fallback display
 }
 
 // Agent represents an agent in the tree
@@ -773,32 +778,7 @@ func (m *Model) addEvent(e Event) {
 // Caller must hold m.mu write lock.
 func (m *Model) addEventLocked(e Event) bool {
 	// Update agent tree first (always do this for status tracking)
-	if e.Rig != "" {
-		rig, ok := m.rigs[e.Rig]
-		if !ok {
-			rig = &Rig{
-				Name:     e.Rig,
-				Agents:   make(map[string]*Agent),
-				Expanded: true,
-			}
-			m.rigs[e.Rig] = rig
-		}
-
-		if e.Actor != "" {
-			agent, ok := rig.Agents[e.Actor]
-			if !ok {
-				agent = &Agent{
-					ID:   e.Actor,
-					Name: e.Actor,
-					Role: e.Role,
-					Rig:  e.Rig,
-				}
-				rig.Agents[e.Actor] = agent
-			}
-			agent.LastEvent = &e
-			agent.LastUpdate = e.Time
-		}
-	}
+	m.updateAgentTreeLocked(e)
 
 	// Filter out events with empty bead IDs (malformed mutations)
 	if e.Type == "update" && e.Target == "" {
@@ -837,6 +817,212 @@ func (m *Model) addEventLocked(e Event) bool {
 	}
 
 	return true
+}
+
+func (m *Model) updateAgentTreeLocked(e Event) {
+	if isAgentTerminalEvent(e.Type) {
+		m.removeAgentLocked(e)
+		return
+	}
+
+	agentID, rigName, role := trackedAgent(e)
+	if agentID == "" || rigName == "" {
+		return
+	}
+
+	rig, ok := m.rigs[rigName]
+	if !ok {
+		rig = &Rig{
+			Name:     rigName,
+			Agents:   make(map[string]*Agent),
+			Expanded: true,
+		}
+		m.rigs[rigName] = rig
+	}
+
+	agent, ok := rig.Agents[agentID]
+	if !ok {
+		agent = &Agent{
+			ID:   agentID,
+			Name: agentID,
+			Role: role,
+			Rig:  rigName,
+		}
+		rig.Agents[agentID] = agent
+	}
+	agent.Role = role
+	agent.LastEvent = &e
+	agent.LastUpdate = e.Time
+	agent.Status = statusForAgentEvent(e.Type)
+}
+
+func trackedAgent(e Event) (id, rig, role string) {
+	id = e.AgentID
+	rig = e.AgentRig
+	role = e.AgentRole
+	if id == "" {
+		id = e.Actor
+		rig = e.Rig
+		role = e.Role
+	}
+
+	parsedID, parsedRig, parsedRole, ok := parseAgentAddress(id)
+	if !ok {
+		return "", "", ""
+	}
+	id = parsedID
+	if rig == "" {
+		rig = parsedRig
+	}
+	if role == "" {
+		role = parsedRole
+	}
+	return id, rig, role
+}
+
+func isAgentTerminalEvent(eventType string) bool {
+	switch eventType {
+	case "done", "session_death", "session_end", "kill":
+		return true
+	default:
+		return false
+	}
+}
+
+func statusForAgentEvent(eventType string) string {
+	switch eventType {
+	case "spawn", "session_start", "boot":
+		return "running"
+	case "sling", "hook":
+		return "working"
+	default:
+		return "idle"
+	}
+}
+
+func (m *Model) removeAgentLocked(e Event) {
+	aliases := buildAgentAliases(e)
+	if aliases.empty() {
+		return
+	}
+
+	for rigName, rig := range m.rigs {
+		for key, agent := range rig.Agents {
+			if agentMatchesAnyAlias(key, agent, aliases) {
+				delete(rig.Agents, key)
+			}
+		}
+		if len(rig.Agents) == 0 {
+			delete(m.rigs, rigName)
+		}
+	}
+}
+
+type trackedAgentAliases struct {
+	strict map[string]struct{}
+	loose  map[string]struct{}
+}
+
+func (a trackedAgentAliases) empty() bool {
+	return len(a.strict) == 0 && len(a.loose) == 0
+}
+
+func buildAgentAliases(e Event) trackedAgentAliases {
+	aliases := trackedAgentAliases{
+		strict: make(map[string]struct{}),
+		loose:  make(map[string]struct{}),
+	}
+	addStrictAgentAlias(aliases.strict, e.AgentID)
+	addStrictAgentAlias(aliases.strict, e.Actor)
+	if isUnscopedSessionAlias(e.Actor) {
+		addLooseAgentAlias(aliases.loose, e.Actor)
+	}
+	for _, alias := range e.AgentAliases {
+		if isUnscopedSessionAlias(alias) {
+			addLooseAgentAlias(aliases.loose, alias)
+		} else {
+			addStrictAgentAlias(aliases.strict, alias)
+		}
+	}
+	return aliases
+}
+
+func agentMatchesAnyAlias(key string, agent *Agent, aliases trackedAgentAliases) bool {
+	candidates := []string{key}
+	if agent != nil {
+		candidates = append(candidates, agent.ID, agent.Name)
+	}
+	for _, candidate := range candidates {
+		expanded := make(map[string]struct{})
+		addStrictAgentAlias(expanded, candidate)
+		for alias := range expanded {
+			if _, ok := aliases.strict[alias]; ok {
+				return true
+			}
+		}
+		if len(aliases.loose) == 0 {
+			continue
+		}
+		loose := make(map[string]struct{})
+		addLooseAgentAlias(loose, candidate)
+		for alias := range loose {
+			if _, ok := aliases.loose[alias]; ok {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func addStrictAgentAlias(aliases map[string]struct{}, raw string) {
+	raw = strings.TrimSpace(strings.TrimSuffix(raw, "/"))
+	if raw == "" || raw == "unknown" {
+		return
+	}
+
+	add := func(value string) {
+		value = strings.TrimSpace(strings.TrimSuffix(value, "/"))
+		if value != "" && value != "unknown" {
+			aliases[value] = struct{}{}
+		}
+	}
+	add(raw)
+
+	if id, _, _, ok := parseAgentAddress(raw); ok {
+		add(id)
+		if legacy := legacyPolecatAddress(id); legacy != "" {
+			add(legacy)
+		}
+	}
+}
+
+func addLooseAgentAlias(aliases map[string]struct{}, raw string) {
+	addStrictAgentAlias(aliases, raw)
+	add := func(value string) {
+		value = strings.TrimSpace(strings.TrimSuffix(value, "/"))
+		if value != "" && value != "unknown" {
+			aliases[value] = struct{}{}
+		}
+	}
+	if parts := strings.Split(raw, "/"); len(parts) > 0 {
+		add(parts[len(parts)-1])
+	}
+	if idx := strings.LastIndex(raw, "-"); idx >= 0 && idx < len(raw)-1 {
+		add(raw[idx+1:])
+	}
+}
+
+func isUnscopedSessionAlias(alias string) bool {
+	alias = strings.TrimSpace(strings.TrimSuffix(alias, "/"))
+	return alias != "" && !strings.Contains(alias, "/") && strings.Contains(alias, "-")
+}
+
+func legacyPolecatAddress(id string) string {
+	parts := strings.Split(strings.TrimSuffix(id, "/"), "/")
+	if len(parts) == 3 && parts[1] == "polecats" && parts[2] != "" {
+		return parts[0] + "/" + parts[2]
+	}
+	return ""
 }
 
 // SetEventChannel sets the channel to receive events from.
