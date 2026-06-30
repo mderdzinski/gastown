@@ -1811,6 +1811,10 @@ func notifyConvoyCompletion(townBeads, convoyID, title string) {
 		style.PrintWarning("could not record convoy completion notification state for %s: %v", convoyID, err)
 		return
 	}
+	if err := beads.ExportIssuesJSONL(townBeads); err != nil {
+		style.PrintWarning("could not persist convoy completion notification state to JSONL for %s: %v", convoyID, err)
+		return
+	}
 
 	// Compute duration since convoy was created.
 	var durationStr string

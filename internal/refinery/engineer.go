@@ -2485,6 +2485,10 @@ func (e *Engineer) claimConvoyCompletionNotification(townRoot, convoyID, fallbac
 		_, _ = fmt.Fprintf(e.output, "[Engineer] Warning: could not record convoy completion notification state for %s: %v\n", convoyID, err)
 		return fields, false
 	}
+	if err := beads.ExportIssuesJSONL(townBeads); err != nil {
+		_, _ = fmt.Fprintf(e.output, "[Engineer] Warning: could not persist convoy completion notification state to JSONL for %s: %v\n", convoyID, err)
+		return fields, false
+	}
 
 	return fields, true
 }

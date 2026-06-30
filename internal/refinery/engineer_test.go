@@ -1265,6 +1265,122 @@ exit 0
 	}
 }
 
+func TestEngineerNotifyConvoyCompletion_JSONLExportPreventsFallbackDuplicate(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("skipping on windows - shell stubs")
+	}
+
+	tmpDir := t.TempDir()
+	townRoot := filepath.Join(tmpDir, "town")
+	rigDir := filepath.Join(townRoot, "testrig")
+	townBeads := filepath.Join(townRoot, ".beads")
+	if err := os.MkdirAll(townBeads, 0755); err != nil {
+		t.Fatalf("mkdir town beads: %v", err)
+	}
+	if err := os.MkdirAll(rigDir, 0755); err != nil {
+		t.Fatalf("mkdir rig: %v", err)
+	}
+
+	issuesPath := filepath.Join(townBeads, "issues.jsonl")
+	initial := `[{"id":"hq-cv-ref","description":"Owner: mayor/"}]` + "\n"
+	if err := os.WriteFile(issuesPath, []byte(initial), 0644); err != nil {
+		t.Fatalf("write issues jsonl: %v", err)
+	}
+
+	binDir := t.TempDir()
+	updatePath := filepath.Join(binDir, "updated.state")
+	exportPath := filepath.Join(binDir, "exported.state")
+	mailLogPath := filepath.Join(binDir, "mail.log")
+	bdPath := filepath.Join(binDir, "bd")
+	gtPath := filepath.Join(binDir, "gt")
+
+	bdScript := `#!/bin/sh
+ISSUES="` + issuesPath + `"
+UPDATE_STATE="` + updatePath + `"
+EXPORT_STATE="` + exportPath + `"
+if [ "$1" = "--allow-stale" ]; then
+  shift
+fi
+case "$1" in
+  version)
+    exit 0
+    ;;
+  show)
+    cat "$ISSUES"
+    exit 0
+    ;;
+  update)
+    touch "$UPDATE_STATE"
+    exit 0
+    ;;
+  export)
+    out=""
+    prev=""
+    for arg in "$@"; do
+      if [ "$prev" = "-o" ]; then
+        out="$arg"
+        prev=""
+        continue
+      fi
+      case "$arg" in
+        -o|--output)
+          prev="-o"
+          ;;
+        --output=*)
+          out="${arg#--output=}"
+          ;;
+      esac
+    done
+    cat > "$out" <<'JSON'
+[{"id":"hq-cv-ref","description":"Owner: mayor/\ncompletion_notified_at: 2026-05-25T02:30:00Z"}]
+JSON
+    touch "$EXPORT_STATE"
+    exit 0
+    ;;
+esac
+exit 0
+`
+	if err := os.WriteFile(bdPath, []byte(bdScript), 0755); err != nil {
+		t.Fatalf("write bd stub: %v", err)
+	}
+
+	gtScript := `#!/bin/sh
+if [ "$1" = "mail" ] && [ "$2" = "send" ]; then
+  echo "$@" >> "` + mailLogPath + `"
+fi
+exit 0
+`
+	if err := os.WriteFile(gtPath, []byte(gtScript), 0755); err != nil {
+		t.Fatalf("write gt stub: %v", err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	e := NewEngineer(&rig.Rig{Name: "testrig", Path: rigDir})
+	e.notifyConvoyCompletion(townRoot, "hq-cv-ref", "Refinery JSONL Guard", "Owner: mayor/")
+	e.notifyConvoyCompletion(townRoot, "hq-cv-ref", "Refinery JSONL Guard", "Owner: mayor/")
+
+	data, err := os.ReadFile(mailLogPath)
+	if err != nil {
+		t.Fatalf("read mail log: %v", err)
+	}
+	if got := strings.Count(string(data), "mail send"); got != 1 {
+		t.Fatalf("mail sends = %d, want 1; log:\n%s", got, string(data))
+	}
+	if _, err := os.Stat(updatePath); err != nil {
+		t.Fatalf("completion notification state was not recorded in Dolt stub: %v", err)
+	}
+	if _, err := os.Stat(exportPath); err != nil {
+		t.Fatalf("completion notification state was not exported to JSONL: %v", err)
+	}
+	exported, err := os.ReadFile(issuesPath)
+	if err != nil {
+		t.Fatalf("read exported issues jsonl: %v", err)
+	}
+	if !strings.Contains(string(exported), "completion_notified_at") {
+		t.Fatalf("exported JSONL missing completion_notified_at:\n%s", string(exported))
+	}
+}
+
 func TestIsClaimStale(t *testing.T) {
 	timeout := DefaultStaleClaimTimeout
 
